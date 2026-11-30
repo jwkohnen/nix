@@ -147,7 +147,13 @@ StringMap attrsToQuery(const Attrs & attrs)
 
 Hash getRevAttr(const Attrs & attrs, const std::string & name)
 {
-    return Hash::parseAny(getStrAttr(attrs, name), HashAlgorithm::SHA1);
+    auto s = getStrAttr(attrs, name);
+    try {
+        return Hash::parseAny(s, HashAlgorithm::SHA1);
+    } catch (BadHash &) {
+        // A SHA-256 repository stores a 64-character revision.
+        return Hash::parseAny(s, HashAlgorithm::SHA256);
+    }
 }
 
 } // namespace nix::fetchers

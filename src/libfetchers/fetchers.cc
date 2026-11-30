@@ -464,10 +464,15 @@ std::optional<Hash> Input::getRev() const
     if (auto s = maybeGetStrAttr(attrs, "rev")) {
         try {
             hash = Hash::parseAnyPrefixed(*s);
-        } catch (BadHash & e) {
-            // Default to sha1 for backwards compatibility with existing
-            // usages (e.g. `builtins.fetchTree` calls or flake inputs).
-            hash = Hash::parseAny(*s, HashAlgorithm::SHA1);
+        } catch (BadHash &) {
+            // Unprefixed hashes default to SHA-1 for backwards compatibility
+            // with existing usages (e.g. `builtins.fetchTree` calls or flake
+            // inputs), but a SHA-256 repository stores a 64-character revision.
+            try {
+                hash = Hash::parseAny(*s, HashAlgorithm::SHA1);
+            } catch (BadHash &) {
+                hash = Hash::parseAny(*s, HashAlgorithm::SHA256);
+            }
         }
     }
 

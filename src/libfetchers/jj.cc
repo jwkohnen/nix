@@ -79,6 +79,21 @@ static std::string runJj(const std::filesystem::path & repoDir, OsStrings args, 
     return res.second;
 }
 
+/* A Jujutsu commit ID is the backing Git commit hash. Git repositories use
+   SHA-1 by default and SHA-256 with `--object-format=sha256`; the length
+   distinguishes the two. */
+static Hash parseCommitId(std::string_view s)
+{
+    switch (s.size()) {
+    case 40:
+        return Hash::parseNonSRIUnprefixed(s, HashAlgorithm::SHA1);
+    case 64:
+        return Hash::parseNonSRIUnprefixed(s, HashAlgorithm::SHA256);
+    default:
+        throw BadHash("Jujutsu commit ID '%s' is not a Git SHA-1 or SHA-256 hash", s);
+    }
+}
+
 struct JjInputScheme : InputScheme
 {
     std::optional<Input> inputFromURL(const ParsedURL & url, bool requireTree) const override
@@ -385,7 +400,7 @@ struct JjInputScheme : InputScheme
             throw Error("unexpected output from 'jj log' for repository %s", PathFmt(repoPath));
 
         return Metadata{
-            .rev = Hash::parseAny(chomp(fields[0]), HashAlgorithm::SHA1),
+            .rev = parseCommitId(chomp(fields[0])),
             .lastModified = string2Int<uint64_t>(chomp(fields[1])).value_or(0),
             .hasConflict = chomp(fields[2]) == "1",
             .bookmarks = std::vector<std::string>(fields.begin() + 3, fields.end()),

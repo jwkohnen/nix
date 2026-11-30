@@ -77,6 +77,23 @@ echo new > "$repo"/dir/bar
 path4=$(fetchjj "" outPath)
 [[ $(cat "$path4"/dir/bar) = new ]]
 
+# A SHA-256-backed repository stores a 64-character commit ID. The fetcher must
+# parse it as SHA-256 rather than reject it as an ill-formed SHA-1 hash, both
+# when reading the working copy and when re-reading an explicit rev.
+shaRepo=$TEST_ROOT/jj-sha256
+if jj git init --object-hash sha256 "$shaRepo" >/dev/null 2>&1; then
+    echo sha256 > "$shaRepo"/hello
+    shaPath=$(nix eval --extra-experimental-features fetch-tree --impure --raw --expr \
+        "toString (builtins.fetchTree { type = \"jj\"; url = \"file://$shaRepo\"; }).outPath")
+    shaRev=$(nix eval --extra-experimental-features fetch-tree --impure --raw --expr \
+        "toString (builtins.fetchTree { type = \"jj\"; url = \"file://$shaRepo\"; }).rev")
+    [[ $(cat "$shaPath"/hello) = sha256 ]]
+    [[ $shaRev =~ ^[0-9a-f]{64}$ ]]
+    shaRevPath=$(nix eval --extra-experimental-features fetch-tree --impure --raw --expr \
+        "toString (builtins.fetchTree { type = \"jj\"; url = \"file://$shaRepo\"; rev = \"$shaRev\"; }).outPath")
+    [[ $shaPath = "$shaRevPath" ]]
+fi
+
 # Filenames with special characters, including spaces and embedded newlines, are
 # tracked and copied correctly (the file list is parsed NUL-separated).
 echo spaced > "$repo/a file with spaces"
