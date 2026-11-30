@@ -5,6 +5,7 @@
 #include "nix/util/hash.hh"
 #include "nix/util/ref.hh"
 #include "nix/util/fun.hh"
+#include "nix/util/memo.hh"
 
 #include <variant>
 
@@ -45,6 +46,14 @@ public:
     bool operator==(const LazyAttr & other) const = delete;
     std::strong_ordering operator<=>(const LazyAttr & other) const = delete;
 };
+
+/**
+ * Wrap a deferred computation in a memoized `LazyAttr`.
+ */
+inline LazyAttr makeLazyAttr(fun<ResolvedAttr()> compute)
+{
+    return make_ref<LazyAttrComputation>(memo<ResolvedAttr>(std::move(compute)));
+}
 
 /**
  * An attribute value.
