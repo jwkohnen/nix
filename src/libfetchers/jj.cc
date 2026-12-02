@@ -36,31 +36,66 @@ namespace nix::fetchers {
 static constexpr std::string_view jjLogTemplate =
     R"(commit_id ++ "\0" ++ committer.timestamp().utc().format("%s") ++ "\0" ++ if(conflict, "1", "0") ++ "\0" ++ local_bookmarks.map(|b| b.name()).join("\0"))";
 
-static RunOptions jjOptions(const std::filesystem::path & repoDir, OsStrings args, bool ignoreWorkingCopy)
+/* The one definition of how the jj executable is found. A downstream packager
+   that must bypass a wrapper installed as `jj` on PATH replaces these two
+   definitions (and flips `jjLookupPath` to false). */
+static constexpr auto jjProgram = OS_STR("jj");
+static constexpr bool jjLookupPath = true;
+
+static std::optional<std::filesystem::path> findJjProgram()
+{
+    if constexpr (jjLookupPath)
+        return ExecutablePath::load().findName(OsString{jjProgram});
+    else {
+        std::filesystem::path program{jjProgram};
+        if (!pathExists(program))
+            return std::nullopt;
+        return program;
+    }
+}
+
+/* The identity jj uses for commits it writes during a fetch. Snapshotting
+   rewrites `@` and rebases its descendants, and jj records the configured user
+   as the committer of those rewritten commits, so a synthetic identity here
+   would leak into the change tree. */
+struct JjIdentity
+{
+    std::string name;
+    std::string email;
+};
+
+static RunOptions jjOptions(
+    const std::filesystem::path & repoDir,
+    OsStrings args,
+    bool ignoreWorkingCopy,
+    const std::optional<JjIdentity> & identity = std::nullopt)
 {
     OsStrings allArgs{
-        // Pin an identity so that snapshotting the working copy never fails or
-        // prompts in environments without a jj/user config. This does not change
-        // the author of the existing `@` commit (it only matters when a *new*
-        // commit is created), so it is safe for the read-only operations we do.
-        OS_STR("--config"),
-        OS_STR("user.name=nix"),
-        OS_STR("--config"),
-        OS_STR("user.email=nix@localhost"),
         // Deterministic, non-interactive output.
         OS_STR("--color"),
         OS_STR("never"),
         OS_STR("--config"),
         OS_STR("ui.paginate=never"),
+        // Mark operations created by the fetcher. The fetcher, not the invoking
+        // user, is the proximate actor of a snapshot taken while reading a
+        // flake, so this deliberately overrides any agent config.
+        OS_STR("--config"),
+        OS_STR("operation.username=nix-jj-fetcher"),
     };
+    if (identity) {
+        allArgs.push_back(OS_STR("--config"));
+        allArgs.push_back(string_to_os_string("user.name=" + identity->name));
+        allArgs.push_back(OS_STR("--config"));
+        allArgs.push_back(string_to_os_string("user.email=" + identity->email));
+    }
     if (ignoreWorkingCopy)
         allArgs.push_back(OS_STR("--ignore-working-copy"));
     for (auto & arg : args)
         allArgs.push_back(std::move(arg));
 
     return {{
-        .program = "jj",
-        .lookupPath = true,
+        .program = jjProgram,
+        .lookupPath = jjLookupPath,
         .args = std::move(allArgs),
         // jj prints file paths relative to the working directory, so run it from
         // the repository root to get root-relative paths.
@@ -69,14 +104,116 @@ static RunOptions jjOptions(const std::filesystem::path & repoDir, OsStrings arg
 }
 
 // runProgram wrapper that uses jjOptions instead of stock RunOptions.
-static std::string runJj(const std::filesystem::path & repoDir, OsStrings args, bool ignoreWorkingCopy = false)
+static std::string runJj(
+    const std::filesystem::path & repoDir,
+    OsStrings args,
+    bool ignoreWorkingCopy = false,
+    const std::optional<JjIdentity> & identity = std::nullopt)
 {
-    auto res = runProgram(jjOptions(repoDir, std::move(args), ignoreWorkingCopy));
+    auto res = runProgram(jjOptions(repoDir, std::move(args), ignoreWorkingCopy, identity));
 
     if (!statusOk(res.first))
         throw ExecError(res.first, "jj %1%", statusToString(res.first));
 
     return res.second;
+}
+
+/* Like runJj, but returns nothing if jj exits unsuccessfully. Used for the
+   read-only identity probe, where a missing value is not an error. */
+static std::optional<std::string> tryRunJj(
+    const std::filesystem::path & repoDir,
+    OsStrings args,
+    bool ignoreWorkingCopy = true,
+    const std::optional<JjIdentity> & identity = std::nullopt)
+{
+    auto res = runProgram(jjOptions(repoDir, std::move(args), ignoreWorkingCopy, identity));
+    if (!statusOk(res.first))
+        return std::nullopt;
+    return res.second;
+}
+
+/* Decode the subset of TOML string syntax `jj config list -T` emits for
+   user.name/user.email. Unknown escapes mean "not a simple string" and make
+   the caller use the fallback identity. */
+static std::optional<std::string> unquoteTomlString(std::string_view s)
+{
+    if (s.size() < 2 || s.front() != '"' || s.back() != '"')
+        return std::nullopt;
+    std::string out;
+    out.reserve(s.size() - 2);
+    for (size_t i = 1; i + 1 < s.size(); ++i) {
+        char c = s[i];
+        if (c != '\\') {
+            out += c;
+            continue;
+        }
+        if (++i >= s.size() - 1)
+            return std::nullopt;
+        switch (s[i]) {
+        case '"':
+            out += '"';
+            break;
+        case '\\':
+            out += '\\';
+            break;
+        case 'b':
+            out += '\b';
+            break;
+        case 'f':
+            out += '\f';
+            break;
+        case 'n':
+            out += '\n';
+            break;
+        case 'r':
+            out += '\r';
+            break;
+        case 't':
+            out += '\t';
+            break;
+        default:
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
+/* Resolve the identity jj itself would use. Only fall back to a synthetic
+   identity when the environment has no user config at all. */
+static JjIdentity readJjIdentity(const std::filesystem::path & repoDir)
+{
+    std::optional<std::string> name;
+    std::optional<std::string> email;
+
+    /* One `jj config list user` invocation. `value` is rendered as TOML; a
+       value we cannot decode is treated as unset. */
+    if (auto output = tryRunJj(
+            repoDir,
+            {OS_STR("config"),
+             OS_STR("list"),
+             OS_STR("user"),
+             OS_STR("-T"),
+             OS_STR(R"(name ++ "\0" ++ value ++ "\0")")})) {
+        auto fields = tokenizeString<std::vector<std::string>>(*output, "\0"s);
+        for (size_t i = 0; i + 1 < fields.size(); i += 2) {
+            if (fields[i] == "user.name")
+                name = unquoteTomlString(fields[i + 1]);
+            else if (fields[i] == "user.email")
+                email = unquoteTomlString(fields[i + 1]);
+        }
+    }
+
+    if (!name || !email)
+        warn(
+            "no Jujutsu user identity is configured for %s; snapshotting as "
+            "'nix-jj-fetcher <nix-jj-fetcher@localhost>', which will be recorded "
+            "as the committer of rewritten commits",
+            PathFmt(repoDir));
+
+    return {
+        .name = name.value_or("nix-jj-fetcher"),
+        .email = email.value_or("nix-jj-fetcher@localhost"),
+    };
 }
 
 /* A Jujutsu commit ID is the backing Git commit hash. Git repositories use
@@ -385,6 +522,13 @@ struct JjInputScheme : InputScheme
     Metadata
     readMetadata(const std::filesystem::path & repoPath, const std::string & revset, bool ignoreWorkingCopy) const
     {
+        /* Snapshotting rewrites `@` and rebases its descendants. Use the
+           identity jj itself would use so those rewrites do not carry the
+           fetcher's synthetic fallback identity. */
+        std::optional<JjIdentity> identity;
+        if (!ignoreWorkingCopy)
+            identity = readJjIdentity(repoPath);
+
         auto output = runJj(
             repoPath,
             {OS_STR("log"),
@@ -393,7 +537,8 @@ struct JjInputScheme : InputScheme
              OS_STR("--no-graph"),
              OS_STR("-T"),
              string_to_os_string(std::string(jjLogTemplate))},
-            ignoreWorkingCopy);
+            ignoreWorkingCopy,
+            identity);
 
         auto fields = tokenizeString<std::vector<std::string>>(output, "\0"s);
         if (fields.size() < 3)
@@ -494,8 +639,10 @@ struct JjInputScheme : InputScheme
 
         /* The workspace name is the (unique) basename of the temporary directory,
            so concurrent fetches don't collide. `jj workspace add` snapshots the
-           main working copy (it rejects `--ignore-working-copy`). */
+           main working copy (it rejects `--ignore-working-copy`), so resolve the
+           identity jj itself would use before it runs. */
         auto workspaceName = tmpDir.filename().string();
+        auto identity = readJjIdentity(repoPath);
 
         runJj(
             repoPath,
@@ -505,7 +652,9 @@ struct JjInputScheme : InputScheme
              string_to_os_string(workspaceName),
              OS_STR("--revision"),
              string_to_os_string(rev),
-             tmpDir.native()});
+             tmpDir.native()},
+            /*ignoreWorkingCopy=*/false,
+            identity);
 
         /* Forget the temporary workspace afterwards, before its directory is
            removed. If the process is killed first, a stale registration is left
@@ -713,9 +862,9 @@ struct JjInputScheme : InputScheme
         /* Flake references to a local `.jj` path are routed here automatically
            (see `flakeref.cc`), so give a clear error if the `jj` command isn't
            available rather than a cryptic exec failure. */
-        if (!ExecutablePath::load().findName(OS_STR("jj")))
+        if (!findJjProgram())
             throw Error(
-                "the 'jj' command is required to fetch Jujutsu inputs, but it was not found in PATH.\n"
+                "the 'jj' command is required to fetch Jujutsu inputs, but it was not found.\n"
                 "\n"
                 "Install Jujutsu (https://jj-vcs.github.io/).");
 

@@ -16,6 +16,13 @@ to determine which files are tracked, so only those are copied:
 builtins.fetchTree { type = "jj"; url = "file:///path/to/working-copy"; }
 ```
 
+Reading a working-copy flake snapshots the working copy, because jj has no
+separate "dirty" state; only tracked files are copied. The snapshot uses the
+configured jj user identity, so commits rewritten by a fetch keep the user's
+committer identity. If no identity is configured, the fetcher falls back to
+`nix-jj-fetcher <nix-jj-fetcher@localhost>` and warns. Operations created by
+the fetcher are recorded with `operation.username = nix-jj-fetcher`.
+
 A flake reference to a local path that contains a `.jj` directory is routed to
 this fetcher automatically, in preference to the Git fetcher: a colocated
 repository (`jj git init --colocate`) has both `.git` and `.jj`, and the presence

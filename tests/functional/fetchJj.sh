@@ -68,6 +68,15 @@ path2=$(fetchjj "" outPath)
 echo amsterdam > "$repo"/hello
 rev2=$(fetchjj "" rev)
 [[ $rev != "$rev2" ]]
+
+# The snapshot uses the configured identity, not a synthetic fallback, so
+# rewritten commits keep the user's committer identity.
+[[ $(jj --repository "$repo" --ignore-working-copy log -r @ --no-graph -T 'committer.name()') = "Nix Test" ]]
+
+# Operations created by the fetcher identify themselves instead of being
+# attributed to the invoking OS user.
+[[ $(jj --repository "$repo" --ignore-working-copy op log -n 1 --no-graph -T 'self.user()') == nix-jj-fetcher@* ]]
+
 path3=$(fetchjj "" outPath)
 [[ $path != "$path3" ]]
 [[ $(cat "$path3"/hello) = amsterdam ]]
