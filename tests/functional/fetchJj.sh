@@ -272,3 +272,26 @@ diff -r "$shallowPath" "$gitPath"
 expectStderr 1 nix eval --extra-experimental-features fetch-tree --impure --expr \
     "(builtins.fetchTree { type = \"jj\"; url = \"git+file://$gitRemote\"; shallow = true; }).revCount" \
     | grepQuiet "revCount"
+
+# A remote fetch must not print jj's "Name and email not configured" warning
+# when the invoking user has no jj identity. Remote clones and fetches only
+# touch the cache, so the fetcher uses its fixed `nix-jj-fetcher` identity.
+# This is the path `nixos-rebuild` takes as root.
+gitRemoteNoId=$TEST_ROOT/git-remote-no-id
+git -c init.defaultBranch=main init -q "$gitRemoteNoId"
+git -C "$gitRemoteNoId" config user.name "Nix Test"
+git -C "$gitRemoteNoId" config user.email test@example.org
+git -C "$gitRemoteNoId" config commit.gpgsign false
+echo no-id > "$gitRemoteNoId"/file1
+git -C "$gitRemoteNoId" add file1
+git -C "$gitRemoteNoId" commit -q -m c1
+
+noUserConfig=$TEST_ROOT/jjconfig-no-user.toml
+: > "$noUserConfig"
+noIdOutput=$(
+    JJ_CONFIG=$noUserConfig nix eval --extra-experimental-features fetch-tree --impure --raw --expr \
+        "toString (builtins.fetchTree { type = \"jj\"; url = \"git+file://$gitRemoteNoId\"; }).outPath" 2>&1
+)
+[[ -n $noIdOutput ]]
+[[ $noIdOutput != *"Name and email not configured"* ]]
+[[ $noIdOutput != *"no Jujutsu user identity is configured"* ]]

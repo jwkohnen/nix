@@ -64,6 +64,16 @@ struct JjIdentity
     std::string email;
 };
 
+/* Cache-only operations (clone, fetch, and materialising a revision through a
+   temporary workspace) never rewrite a user's commits, but jj still warns when
+   an operation is committed without a user identity. Give those paths a stable
+   synthetic identity; local working-copy snapshots resolve the user's identity
+   instead. */
+static const JjIdentity fetcherIdentity{
+    .name = "nix-jj-fetcher",
+    .email = "nix-jj-fetcher@localhost",
+};
+
 static RunOptions jjOptions(
     const std::filesystem::path & repoDir,
     OsStrings args,
@@ -211,8 +221,8 @@ static JjIdentity readJjIdentity(const std::filesystem::path & repoDir)
             PathFmt(repoDir));
 
     return {
-        .name = name.value_or("nix-jj-fetcher"),
-        .email = email.value_or("nix-jj-fetcher@localhost"),
+        .name = name.value_or(fetcherIdentity.name),
+        .email = email.value_or(fetcherIdentity.email),
     };
 }
 
@@ -632,17 +642,23 @@ struct JjInputScheme : InputScheme
        A workspace checkout is backend-agnostic and reproduces file modes and
        symlinks natively. */
     StorePath checkoutRevToStore(
-        Store & store, const std::filesystem::path & repoPath, const std::string & rev, std::string_view name) const
+        Store & store,
+        const std::filesystem::path & repoPath,
+        const std::string & rev,
+        std::string_view name,
+        std::optional<JjIdentity> identity = std::nullopt) const
     {
         auto tmpDir = createTempDir();
         AutoDelete delTmpDir(tmpDir, true);
 
         /* The workspace name is the (unique) basename of the temporary directory,
            so concurrent fetches don't collide. `jj workspace add` snapshots the
-           main working copy (it rejects `--ignore-working-copy`), so resolve the
-           identity jj itself would use before it runs. */
+           main working copy (it rejects `--ignore-working-copy`), so use the
+           caller-supplied identity for a remote cache, or resolve the identity
+           jj itself would use for a local repository. */
         auto workspaceName = tmpDir.filename().string();
-        auto identity = readJjIdentity(repoPath);
+        if (!identity)
+            identity = readJjIdentity(repoPath);
 
         runJj(
             repoPath,
@@ -662,7 +678,11 @@ struct JjInputScheme : InputScheme
            forget`. */
         Finally forgetWorkspace([&] {
             try {
-                runJj(repoPath, {OS_STR("workspace"), OS_STR("forget"), string_to_os_string(workspaceName)});
+                runJj(
+                    repoPath,
+                    {OS_STR("workspace"), OS_STR("forget"), string_to_os_string(workspaceName)},
+                    /*ignoreWorkingCopy=*/false,
+                    identity);
             } catch (...) {
                 ignoreExceptionInDestructor();
             }
@@ -808,7 +828,7 @@ struct JjInputScheme : InputScheme
                 args.push_back(string_to_os_string(url));
                 args.push_back(cacheDir.native());
                 /* Run in the (existing) parent; `jj git clone` creates cacheDir. */
-                runJj(cacheDir.parent_path(), std::move(args));
+                runJj(cacheDir.parent_path(), std::move(args), /*ignoreWorkingCopy=*/false, fetcherIdentity);
             };
 
             if (pathExists(cacheDir / ".jj")) {
@@ -819,7 +839,8 @@ struct JjInputScheme : InputScheme
                     runJj(
                         cacheDir,
                         {OS_STR("git"), OS_STR("fetch"), OS_STR("--remote"), OS_STR("origin")},
-                        /*ignoreWorkingCopy=*/true);
+                        /*ignoreWorkingCopy=*/true,
+                        fetcherIdentity);
                 } catch (ExecError &) {
                     /* The cache may be corrupt (e.g. from an interrupted earlier
                        fetch); recover by re-cloning from scratch. */
@@ -846,7 +867,7 @@ struct JjInputScheme : InputScheme
         if (auto res = settings.getCache()->lookupStorePath(revInfoKey(meta.rev), store))
             return makeResult(res->value, res->storePath, meta.rev);
 
-        auto storePath = checkoutRevToStore(store, cacheDir, meta.rev.gitRev(), name);
+        auto storePath = checkoutRevToStore(store, cacheDir, meta.rev.gitRev(), name, fetcherIdentity);
 
         Attrs infoAttrs({{"lastModified", (uint64_t) meta.lastModified}});
         settings.getCache()->upsert(revInfoKey(meta.rev), store, infoAttrs, storePath);

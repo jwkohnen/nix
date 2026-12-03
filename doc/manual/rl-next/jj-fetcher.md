@@ -20,8 +20,11 @@ Reading a working-copy flake snapshots the working copy, because jj has no
 separate "dirty" state; only tracked files are copied. The snapshot uses the
 configured jj user identity, so commits rewritten by a fetch keep the user's
 committer identity. If no identity is configured, the fetcher falls back to
-`nix-jj-fetcher <nix-jj-fetcher@localhost>` and warns. Operations created by
-the fetcher are recorded with `operation.username = nix-jj-fetcher`.
+`nix-jj-fetcher <nix-jj-fetcher@localhost>` and warns. Remote-cache operations
+(`jj git clone`, `jj git fetch`, and materialising a revision through a
+temporary workspace) use the same synthetic identity without warning, because
+they do not rewrite a user's commits. Operations created by the fetcher are
+recorded with `operation.username = nix-jj-fetcher`.
 
 A flake reference to a local path that contains a `.jj` directory is routed to
 this fetcher automatically, in preference to the Git fetcher: a colocated
